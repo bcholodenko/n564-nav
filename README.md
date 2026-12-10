@@ -1,4 +1,5 @@
-# n564-nav — Navigator
+If you found this project useful and want to support it and future projects: [<img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" width="150">](https://buymeacoffee.com/bcholodenko)
+# n564-nav — Outdoor GPS Navigator
 
 A handheld GPS app for the MiTAC N564 tablet, inspired by rugged outdoor GPS
 handhelds. Everything works offline:
