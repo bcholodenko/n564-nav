@@ -39,6 +39,7 @@ exec python3 -m n564nav "$@"
 EOS
 chmod +x /usr/local/bin/n564-nav
 
+install -D -m 644 data/n564-nav.png /usr/local/share/icons/hicolor/256x256/apps/n564-nav.png
 mkdir -p /usr/local/share/applications
 cat > /usr/local/share/applications/n564-nav.desktop <<'EOS'
 [Desktop Entry]
@@ -46,7 +47,7 @@ Type=Application
 Name=Navigator
 Comment=Offline topo map, GPS tracks and waypoints
 Exec=n564-nav
-Icon=find-location
+Icon=n564-nav
 Terminal=false
 Categories=Utility;Maps;
 EOS

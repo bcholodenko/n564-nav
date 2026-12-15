@@ -10,7 +10,6 @@ import time
 import pygame
 
 from . import astro, geo
-from .store import Track, path_length
 from .trip import Averager, fmt_area, perimeter, polygon_area, project
 from .ui import corner_brackets, panel
 

@@ -33,6 +33,7 @@ DEFAULTS = {
     "track_min_m": 4.0,
     "track_max_s": 30,
     "orientation": "portrait",
+    "rotate": "auto",           # auto: follow the tablet (n564-autorotate); fixed
     "touch_cal_finger": {},
     "brightness": "auto",       # "auto" or a percentage
     "track_log": "auto",        # auto | 1s 5s 30s | 10m 50m

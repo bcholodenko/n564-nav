@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Minimal reader for local PMTiles v3 archives (https://github.com/protomaps/PMTiles)."""
-import gzip
 import json
 import mmap
 import struct

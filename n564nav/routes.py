@@ -9,7 +9,6 @@ import glob
 import math
 import os
 import shutil
-import time
 import xml.etree.ElementTree as ET
 
 import pygame

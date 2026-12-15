@@ -5,7 +5,6 @@ maps. The address holds a random key shown on the tablet, so only someone who
 can see the screen can use it.
 """
 import html
-import io
 import os
 import secrets
 import shutil

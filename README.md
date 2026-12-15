@@ -1,5 +1,6 @@
 If you found this project useful and want to support it and future projects: [<img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" width="150">](https://buymeacoffee.com/bcholodenko)
-# n564-nav — Outdoor GPS Navigator
+
+# n564-nav — Navigator
 
 A handheld GPS app for the MiTAC N564 tablet, inspired by rugged outdoor GPS
 handhelds. Everything works offline:
@@ -99,7 +100,11 @@ current theme and layers):
     Wi-Fi (address with a random key shown on screen): download tracks,
     waypoints and photos (one by one or zipped), upload GPX routes and maps
   - **Satellites**, **Setup** (theme, brightness, units, coordinate format,
-    orientation, screen off after 30 s – 5 min or never, power, track points,
+    orientation (AUTO follows the tablet when n564-linux's n564-autorotate runs;
+    touch calibration for each orientation is worked out from one measured;
+    Navigator only turns the screen while it is the focused window and hands
+    rotation back to the desktop when you switch away),
+    screen off after 30 s – 5 min or never, power, track points,
     touch calibration)
 - **Track points:** AUTO (every 4 m, or 30 s when still), every 1 / 5 / 30 s,
   or every 10 / 50 m
@@ -117,6 +122,18 @@ current theme and layers):
   m–km; coordinates DDM, DD, DMS, UTM, MGRS
 
 Desktop test: `python3 -m n564nav --sim --windowed 600x1024`
+
+## Recent changes
+
+- **0.3.8** — a plain window made fullscreen by sway, so landscape is drawn at
+  the right size (SDL's own fullscreen stretched the panel's portrait mode)
+- **0.3.7** — app icon
+- **0.3.6** — the screen-off timer runs only while Navigator is in front, and
+  switching away turns the screen back on
+- **0.3.4 / 0.3.5** — touch calibrations with negative values are applied
+  (`swaymsg --`), and the portrait touch frames are the right way round
+- **0.3.3** — Navigator turns the screen only while it is focused and hands
+  rotation back to the desktop when you switch away
 
 ## License
 

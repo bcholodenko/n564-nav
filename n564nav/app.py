@@ -8,7 +8,7 @@ import pygame
 
 from . import backlight, geo
 from .gps import GpsdSource, SimSource
-from .store import Recorder, Settings, Track, Waypoints, path_length
+from .store import Recorder, Settings, Track, Waypoints
 from .features import MENU_CHILDREN, Features
 from .photo import PhotoMixin
 from .routes import RouteMixin
@@ -103,6 +103,8 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         self.fingers = {}
         self.pinch = None
         self.last_tap = (0, (0, 0))
+        self.has_screen = True      # __main__ claimed the rotation for us
+        self.focused = True
         self.batt = (None, 0)
         self.dirty = True
         self.running = True
@@ -117,9 +119,13 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
             w, h = (int(v) for v in self.args.windowed.split("x"))
             self.screen = pygame.display.set_mode((w, h))
         else:
-            # RESIZABLE: when sway rotates the output the window changes shape and
-            # pygame must follow, or the old-sized picture gets stretched
-            self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN | pygame.RESIZABLE)
+            # A plain RESIZABLE window that sway makes fullscreen: when the output
+            # turns, sway resizes the window and the surface follows. (SDL's own
+            # FULLSCREEN picks a display mode - the panel has only its portrait
+            # 600x1024 - and scales the picture into it: stretched in landscape.)
+            from . import sway
+            self.screen = pygame.display.set_mode((0, 0), pygame.RESIZABLE)
+            sway.fullscreen_self_when_mapped()
         pygame.mouse.set_visible(bool(self.args.windowed))
         self._layout()
 
@@ -149,19 +155,24 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         if getattr(self, "_sync_tried", None) == ws:
             return False                     # already tried for this size
         self._sync_tried = ws
-        surf = pygame.display.set_mode(ws, pygame.FULLSCREEN | pygame.RESIZABLE)
-        if surf.get_size() != ws:
-            # fullscreen kept the old mode: use a plain window of the new size and
-            # let sway make it fullscreen again
-            from . import sway
-            surf = pygame.display.set_mode(ws, pygame.RESIZABLE)
-            sway.fullscreen_self()
+        # a plain window of the new size, made fullscreen by sway (see open_display)
+        from . import sway
+        surf = pygame.display.set_mode(ws, pygame.RESIZABLE)
+        sway.fullscreen_self()
         self.screen = surf
         self._layout()
         return True
 
-    def set_orientation(self, value):
+    def set_orientation(self, value, auto=False):
         from . import sway
+        if value == "auto":
+            self.cfg["rotate"] = "auto"
+            self.cfg.save()
+            value = sway.sensor_orientation() or self.cfg["orientation"]
+            if value == self.cfg["orientation"]:
+                return
+        elif not auto:
+            self.cfg["rotate"] = "fixed"
         self.cfg["orientation"] = value
         self.cfg.save()
         if getattr(self.args, "output", None) and not self.args.windowed:
@@ -182,8 +193,71 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
                 pygame.event.pump()
                 self.sync_display()
             self.tiles.cache.clear()
-            if not self.cal_matrix():
+            if not self.cal_matrix() and not self.derive_calibration():
                 self.start_calibration()
+
+    def derive_calibration(self):
+        """Work out this orientation's touch calibration from another one."""
+        from . import sway
+        cal = dict(self.cfg.get(self.CAL_KEY) or {})
+        want = self.cfg["orientation"]
+        for have in ("portrait", "landscape", "portrait-flipped", "landscape-flipped"):
+            if have != want and cal.get(have) and want in sway.TOUCH:
+                cal[want] = [round(v, 5) for v in sway.derive_touch(cal[have], have, want)]
+                self.cfg[self.CAL_KEY] = cal
+                self.cfg.save()
+                return True
+        return False
+
+    def focus_changed(self, gained):
+        """Own the screen's rotation only while we are the focused window.
+
+        While Navigator rotates the output itself, libinput touch stays in the
+        raw landscape frame (we correct touches ourselves). Other windows -- the
+        home screen, a terminal -- need n564-autorotate's per-orientation
+        calibration, so hand rotation back to it when focus moves away."""
+        self.focused = gained
+        if gained:
+            self.last_input = time.monotonic()
+        else:
+            # the screen-off timer only counts our own touches: never leave
+            # the backlight off for another app, which could not wake it
+            self.wake()
+        if self.args.windowed or not getattr(self.args, "output", None):
+            return
+        from . import sway
+        if gained and not self.has_screen:
+            self.has_screen = True
+            sway.claim()
+            if self.cfg.get("rotate", "auto") == "auto":
+                o = sway.sensor_orientation()
+                if o in sway.TRANSFORMS:
+                    self.cfg["orientation"] = o
+            sway.apply(self.args.output, self.cfg["orientation"])
+            self.sync_display()
+            self.dirty = True
+        elif not gained and self.has_screen:
+            self.has_screen = False
+            self.fingers = {}
+            self.press = None
+            self.pinch = None
+            sway.release()          # n564-autorotate puts the desktop right
+
+    def follow_rotation(self):
+        """ROTATION AUTO: turn with the tablet (n564-autorotate says how it is held)."""
+        if not self.has_screen:
+            return
+        if self.cfg.get("rotate", "auto") != "auto" or self.args.windowed \
+                or self.calib is not None or self.edit is not None or self.fingers:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_rot_check", 0) < 0.5:
+            return
+        self._rot_check = now
+        from . import sway
+        o = sway.sensor_orientation()
+        if o and o != self.cfg["orientation"]:
+            self.set_orientation(o, auto=True)
 
     # ---- settings / theme ------------------------------------------------
 
@@ -311,6 +385,7 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         if self.tiles.poll():
             self.dirty = True
         self.camera_update()
+        self.follow_rotation()
         if self.xfer is not None and len(self.xfer.log) != getattr(self, "_xfer_n", 0):
             self._xfer_n = len(self.xfer.log)
             self.dirty = True
@@ -439,6 +514,10 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         return (nx * self.W, ny * self.H)
 
     def handle(self, ev):
+        if ev.type == pygame.WINDOWFOCUSGAINED:
+            self.focus_changed(True)
+        elif ev.type == pygame.WINDOWFOCUSLOST:
+            self.focus_changed(False)
         is_touch_mouse = getattr(ev, "touch", False) and ev.type in (
             pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.MOUSEMOTION)
         if ev.type in (pygame.FINGERDOWN, pygame.MOUSEBUTTONDOWN, pygame.KEYDOWN):
@@ -852,7 +931,7 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         if self.blanked is not None:
             return
         t = self.screen_off_after()
-        if not t or self.args.windowed or self.calib is not None \
+        if not t or self.args.windowed or not self.focused or self.calib is not None \
                 or self.screen_name in ("camera", "transfer") or self.fingers:
             return
         if time.monotonic() - self.last_input > t:
@@ -1538,9 +1617,11 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
                      self.cfg["coords"], lambda v: self.set_cfg("coords", v))
         y = self.seg(y, "Map text size", [(1.0, "1×"), (1.5, "1.5×"), (2.0, "2×")],
                      float(self.cfg["map_scale"]), lambda v: self.set_cfg("map_scale", v))
-        y = self.seg(y, "Orientation", [("portrait", "PORTRAIT"), ("portrait-flipped", "FLIPPED"),
-                                        ("landscape", "LANDSCAPE")],
-                     self.cfg["orientation"], self.set_orientation)
+        y = self.seg(y, "Orientation", [("auto", "AUTO"), ("portrait", "PORT"),
+                                        ("portrait-flipped", "PORT 180"), ("landscape", "LAND"),
+                                        ("landscape-flipped", "LAND 180")],
+                     "auto" if self.cfg.get("rotate", "auto") == "auto" else self.cfg["orientation"],
+                     self.set_orientation)
         y = self.seg(y, "Screen off after no touch", [(30, "30 S"), (60, "1 MIN"), (120, "2 MIN"),
                                                       (300, "5 MIN"), (0, "NEVER")],
                      int(self.cfg.get("screen_off", 120)), lambda v: self.set_cfg("screen_off", v))
