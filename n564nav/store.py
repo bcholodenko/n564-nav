@@ -17,10 +17,12 @@ import time
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
+from . import symbols
 from .geo import distance
 
 ROOT = os.path.expanduser("~/Navigator")
 GPX_NS = "{http://www.topografix.com/GPX/1/1}"
+N564_NS = "urn:n564-nav"                   # our GPX extensions (proximity alarm radius)
 
 DEFAULTS = {
     "theme": "dark",
@@ -40,6 +42,8 @@ DEFAULTS = {
     "screen_off": 120,          # seconds without a touch; 0 = never
     "power": "normal",          # normal | low
     "cam_rot": 0,
+    "exp_interval": 600,        # expedition: seconds between points
+    "exp_sleep": True,          # expedition: suspend between points
 }
 
 # track logging choices: (setting, label, seconds, metres)
@@ -102,6 +106,11 @@ def wpt_xml(w, tag="wpt"):
         s += "<name>%s</name>" % escape(w["name"])
     if w.get("photo"):
         s += '<link href="%s"><type>image/jpeg</type></link>' % escape(w["photo"])
+    sym = w.get("sym_raw") or (symbols.GPX_NAME.get(w["sym"]) if w.get("sym") else None)
+    if sym:
+        s += "<sym>%s</sym>" % escape(sym)
+    if w.get("alarm"):
+        s += '<extensions><n564:alarm xmlns:n564="%s">%d</n564:alarm></extensions>' % (N564_NS, w["alarm"])
     return s + "</%s>\n" % tag
 
 
@@ -123,6 +132,16 @@ def read_gpx(path):
         ln = e.find(GPX_NS + "link")
         if ln is not None and (ln.get("href") or "").lower().endswith((".jpg", ".jpeg")):
             p["photo"] = ln.get("href")
+        sy = e.find(GPX_NS + "sym")
+        if sy is not None and sy.text:
+            k = symbols.from_gpx(sy.text)
+            if k:
+                p["sym"] = k
+            else:
+                p["sym_raw"] = sy.text.strip()      # someone else's symbol: keep it as it was
+        al = e.find(".//{%s}alarm" % N564_NS)
+        if al is not None and (al.text or "").strip().isdigit():
+            p["alarm"] = int(al.text)
         return p
 
     wpts = [pt(e) for e in root.iter(GPX_NS + "wpt")]
@@ -289,6 +308,18 @@ class Recorder:
         os.fsync(self.journal.fileno())
         if time.monotonic() - self.last_gpx > 60:
             self.flush_gpx()
+
+    def add_point(self, fix):
+        """Record this fix as it is (expedition mode picks its own points)."""
+        if not self.recording or not fix.valid:
+            return
+        p = {"lat": fix.lat, "lon": fix.lon, "ele": fix.alt, "time": fix.time or time.time()}
+        self.points.append(p)
+        self.journal.write("%.7f,%.7f,%s,%.1f\n" % (
+            p["lat"], p["lon"], "" if p["ele"] is None else "%.1f" % p["ele"], p["time"]))
+        self.journal.flush()
+        os.fsync(self.journal.fileno())
+        self.flush_gpx()
 
     def flush_gpx(self):
         if self.recording and self.points:

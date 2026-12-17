@@ -6,6 +6,8 @@ the level where n564-backlight restores it from after the screen blanks.
 """
 import glob
 import os
+import threading
+import time
 
 RUN = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
 MANUAL_FLAG = os.path.join(RUN, "n564-backlight.manual")
@@ -80,3 +82,48 @@ def set_auto():
         os.remove(MANUAL_FLAG)
     except OSError:
         pass
+
+
+# ---- deferred writes for sliders -------------------------------------------
+# The backlight takes a moment for every level it is given; writing each step
+# of a drag made it crawl through all of them after the finger stopped. The
+# slider calls set_percent_soon(); the level is written (off the UI thread)
+# once it has not changed for SETTLE seconds, or at once on flush().
+
+SETTLE = 0.25
+_cv = threading.Condition()
+_want = {"pct": None, "t": 0.0, "now": False}
+_thread = None
+
+
+def _writer():
+    while True:
+        with _cv:
+            while _want["pct"] is None:
+                _cv.wait()
+            while not _want["now"]:
+                left = SETTLE - (time.monotonic() - _want["t"])
+                if left <= 0:
+                    break
+                _cv.wait(left)
+            pct = _want["pct"]
+            _want.update(pct=None, now=False)
+        set_percent(pct)
+
+
+def set_percent_soon(pct):
+    global _thread
+    with _cv:
+        if _thread is None:
+            _thread = threading.Thread(target=_writer, daemon=True)
+            _thread.start()
+        _want.update(pct=pct, t=time.monotonic())
+        _cv.notify()
+
+
+def flush():
+    """The finger lifted: write the pending level now."""
+    with _cv:
+        if _want["pct"] is not None:
+            _want["now"] = True
+            _cv.notify()

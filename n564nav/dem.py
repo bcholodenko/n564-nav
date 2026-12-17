@@ -6,6 +6,7 @@ Terrarium PNG: elevation_m = R * 256 + G + B / 256 - 32768.
 """
 import io
 import math
+import os
 import sqlite3
 from collections import OrderedDict
 
@@ -35,16 +36,24 @@ def decode_terrarium_png(data):
 
 
 class Terrain:
-    """Reads an MBTiles file of Terrarium PNG tiles."""
+    """Reads MBTiles files of Terrarium PNG tiles. `path` may name several
+    files separated by os.pathsep (one per downloaded area); a tile comes
+    from the first file that has it."""
 
     def __init__(self, path, cache=48):
         self.path = path
-        self.db = sqlite3.connect("file:%s?mode=ro" % path, uri=True, check_same_thread=False)
+        self.dbs = [sqlite3.connect("file:%s?mode=ro" % p, uri=True, check_same_thread=False)
+                    for p in path.split(os.pathsep) if p]
+        self.db = self.dbs[0]
         meta = dict(self.db.execute("SELECT name, value FROM metadata").fetchall())
         self.meta = meta
-        r = self.db.execute("SELECT MIN(zoom_level), MAX(zoom_level) FROM tiles").fetchone()
-        self.minzoom = int(meta.get("minzoom", r[0] or 0))
-        self.maxzoom = int(meta.get("maxzoom", r[1] or 0))
+        lo, hi = [], []
+        for db in self.dbs:
+            m = dict(db.execute("SELECT name, value FROM metadata").fetchall())
+            r = db.execute("SELECT MIN(zoom_level), MAX(zoom_level) FROM tiles").fetchone()
+            lo.append(int(m.get("minzoom", r[0] or 0)))
+            hi.append(int(m.get("maxzoom", r[1] or 0)))
+        self.minzoom, self.maxzoom = min(lo), max(hi)
         self.cache = OrderedDict()
         self.cache_n = cache
 
@@ -66,9 +75,13 @@ class Terrain:
         n = 1 << z
         arr = None
         if 0 <= y < n:
-            row = self.db.execute(
-                "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?",
-                (z, x % n, n - 1 - y)).fetchone()
+            row = None
+            for db in self.dbs:
+                row = db.execute(
+                    "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?",
+                    (z, x % n, n - 1 - y)).fetchone()
+                if row:
+                    break
             if row:
                 try:
                     arr = decode_terrarium_png(row[0])

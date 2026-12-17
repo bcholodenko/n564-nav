@@ -9,7 +9,7 @@ import pygame
 THEMES = {
     # Near-black chrome, full-colour map, mint accent.
     "dark": dict(
-        name="DARK", bg=(9, 11, 14), panel=(11, 14, 18), panel_a=228,
+        name="DARK", bg=(9, 11, 14), panel=(11, 14, 18), panel_a=255,
         line=(46, 54, 62), text=(232, 237, 242), dim=(128, 138, 148),
         accent=(86, 240, 160), warn=(255, 176, 32), alert=(255, 76, 76),
         rec=(255, 76, 76), saved=(92, 176, 255), route=(255, 176, 32),
@@ -17,7 +17,7 @@ THEMES = {
         map_tint=None),
     # Red on black: keeps night vision; the map is turned red and dimmed.
     "night": dict(
-        name="NIGHT", bg=(0, 0, 0), panel=(6, 0, 0), panel_a=236,
+        name="NIGHT", bg=(0, 0, 0), panel=(6, 0, 0), panel_a=255,
         line=(72, 12, 8), text=(255, 64, 44), dim=(150, 34, 24),
         accent=(255, 64, 44), warn=(255, 96, 40), alert=(255, 40, 28),
         rec=(255, 40, 28), saved=(200, 50, 30), route=(255, 110, 60),
@@ -25,7 +25,7 @@ THEMES = {
         map_tint=(150, 26, 16)),
     # Light panels, black type: the most readable option in sun.
     "day": dict(
-        name="DAY", bg=(236, 236, 232), panel=(250, 250, 248), panel_a=242,
+        name="DAY", bg=(236, 236, 232), panel=(250, 250, 248), panel_a=255,
         line=(24, 24, 24), text=(8, 8, 8), dim=(78, 78, 78),
         accent=(0, 112, 66), warn=(176, 98, 0), alert=(204, 16, 16),
         rec=(204, 16, 16), saved=(0, 76, 200), route=(204, 98, 0),
@@ -60,6 +60,7 @@ class Fonts:
         self.scale = scale
         self.cache = {}
         self.text_cache = OrderedDict()
+        self.glyphs = {}
 
     def get(self, kind, size):
         key = (kind, size)
@@ -67,6 +68,16 @@ class Fonts:
             px = max(8, int(size * self.scale))
             self.cache[key] = pygame.font.Font(_font_path(kind), px)
         return self.cache[key]
+
+    def glyph(self, ch, kind, size, color):
+        """One character, rendered once (letter-spaced text is built from these)."""
+        key = (ch, kind, size, color)
+        g = self.glyphs.get(key)
+        if g is None:
+            if len(self.glyphs) > 2000:
+                self.glyphs.clear()
+            g = self.glyphs[key] = self.get(kind, size).render(ch, True, color)
+        return g
 
     def render(self, text, kind, size, color, track=0):
         """Rendered text surface; `track` adds letter spacing (px at scale 1)."""
@@ -78,7 +89,7 @@ class Fonts:
         f = self.get(kind, size)
         if track and len(text) > 1:
             gap = max(1, int(track * self.scale))
-            glyphs = [f.render(ch, True, color) for ch in text]
+            glyphs = [self.glyph(ch, kind, size, color) for ch in text]
             w = sum(g.get_width() for g in glyphs) + gap * (len(glyphs) - 1)
             s = pygame.Surface((w, f.get_height()), pygame.SRCALPHA)
             x = 0
@@ -95,15 +106,37 @@ class Fonts:
 
 # ---- drawing primitives ---------------------------------------------------
 
+_shades = OrderedDict()
+
+
+def shade(dst, rect, color, alpha):
+    """Fill `rect` with `color` at `alpha` over what is there. Uses a cached
+    opaque surface with whole-surface alpha: no new surface per frame and no
+    per-pixel alpha to blend."""
+    r = pygame.Rect(rect)
+    if r.width <= 0 or r.height <= 0:
+        return
+    if alpha >= 255:
+        dst.fill(color, r)
+        return
+    key = (r.size, tuple(color), alpha)
+    s = _shades.get(key)
+    if s is None:
+        s = pygame.Surface(r.size).convert(dst) if dst.get_bitsize() >= 24 else pygame.Surface(r.size)
+        s.fill(color)
+        s.set_alpha(alpha)
+        _shades[key] = s
+        if len(_shades) > 48:
+            _shades.popitem(last=False)
+    else:
+        _shades.move_to_end(key)
+    dst.blit(s, r.topleft)
+
+
 def panel(dst, rect, th, alpha=None, brackets=True, border=True):
     r = pygame.Rect(rect)
     a = th["panel_a"] if alpha is None else alpha
-    if a >= 255:
-        dst.fill(th["panel"], r)
-    else:
-        s = pygame.Surface(r.size, pygame.SRCALPHA)
-        s.fill(th["panel"] + (a,))
-        dst.blit(s, r.topleft)
+    shade(dst, r, th["panel"], a)
     if border:
         pygame.draw.rect(dst, th["line"], r, 1)
     if brackets:
@@ -189,6 +222,16 @@ def icon(dst, kind, cx, cy, s, color, alt=None):
         pygame.draw.polygon(dst, color, [(cx, cy - s * 0.55), (cx, cy + s * 0.55)] +
                             [(cx + s * 0.55 * math.cos(math.radians(a)),
                               cy + s * 0.55 * math.sin(math.radians(a))) for a in range(90, -91, -15)])
+    elif kind in ("lock", "unlock"):
+        body = pygame.Rect(0, 0, int(s * 1.2), int(s * 0.95))
+        body.midtop = (cx, int(cy - s * 0.05))
+        pygame.draw.rect(dst, color, body, border_radius=max(1, int(s * 0.12)))
+        arc = pygame.Rect(0, 0, int(s * 0.8), int(s * 1.0))
+        arc.midbottom = (cx + (int(s * 0.45) if kind == "unlock" else 0), body.top + int(s * 0.3))
+        pygame.draw.arc(dst, color, arc, 0, math.pi, w)
+        pygame.draw.line(dst, color, (arc.left + w // 2, arc.centery), (arc.left + w // 2, body.top), w)
+        if kind == "lock":
+            pygame.draw.line(dst, color, (arc.right - w // 2 - 1, arc.centery), (arc.right - w // 2 - 1, body.top), w)
     elif kind == "back":
         pygame.draw.lines(dst, color, False, [(cx + s * 0.25, cy - s * 0.55), (cx - s * 0.3, cy),
                                               (cx + s * 0.25, cy + s * 0.55)], w + 1)

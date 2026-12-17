@@ -19,6 +19,9 @@ from .pmtiles import PMTiles
 
 FONT = "IBM Plex Sans Condensed"
 FONT_FALLBACK = "DejaVu Sans Condensed"
+# the drive map labels in Inter (Debian fonts-inter) when it is installed
+DRIVE_FONT = "Inter" if os.path.exists("/usr/share/fonts/opentype/inter/Inter-Medium.otf") else FONT
+_family = FONT
 
 
 def _hex(h):
@@ -71,6 +74,21 @@ THEMES = {
     "dark": {k: (_hex(v) if isinstance(v, str) else v) for k, v in _DARK.items()},
 }
 THEMES["night"] = _night(_DARK)
+
+# "drive": a quiet dark map for in-car dashboards: dark grey land, muted water
+# and parks, roads in greys by importance. Used with the "drive" layer option,
+# which also leaves out everything a driver doesn't need (faster to draw).
+_DRIVE = dict(_DARK)
+_DRIVE.update(
+    bg="#1a1d21", water="#1f2d3b", water_line="#2a4258", ocean="#1b2836",
+    forest="#1c2520", scrub="#1c2220", grass="#1d2621", park="#1d2621", protected="#1c2520",
+    urban="#1a1d21", farmland="#1a1d21", building="#24282d", cemetery="#1c2520",
+    industrial="#1b1e23", school="#1b1e22", military="#1b1e22",
+    hw="#9aa3ad", hw_case="#1a1d21", major="#6c737b", major_case="#1a1d21",
+    minor="#41474e", minor_case="#1a1d21", service="#33383e",
+    text="#c9cfd5", halo="#1a1d21", text_water="#7f9bb3")
+THEMES["drive"] = {k: (_hex(v) if isinstance(v, str) else v) for k, v in _DRIVE.items()}
+DRIVE_LANDUSE = {"park", "forest", "grass", "protected"}
 
 LANDUSE = {
     "forest": "forest", "wood": "forest", "nature_reserve": "protected",
@@ -126,7 +144,7 @@ def _terrain(path):
 
 
 def _font(ctx, size, bold=False):
-    ctx.select_font_face(FONT, cairo.FONT_SLANT_NORMAL,
+    ctx.select_font_face(_family, cairo.FONT_SLANT_NORMAL,
                          cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
     ctx.set_font_size(size)
 
@@ -192,7 +210,7 @@ def _road_class(p):
         return "track" if det == "track" else "trail"
     if kind == "highway":
         return "hw"
-    if kind == "major_road":
+    if kind in ("major_road", "medium_road"):         # medium: secondary/tertiary
         return "major"
     if kind == "minor_road":
         return "service" if det == "service" else "minor"
@@ -287,11 +305,17 @@ def _render(job):
     layers = {}
     tr = None
     t0 = time.perf_counter()
-    want = tuple(n for n in ("earth", "landcover", "landuse", "natural", "water", "roads",
-                             "boundaries", "transit", "places", "pois", "buildings",
-                             "physical_point", "physical_line")
-                 if not (n == "buildings" and (not lay.get("buildings", True) or z < 14))
-                 and not (n == "pois" and not (lay.get("pois", True) and lay.get("labels", True))))
+    drive = bool(lay.get("drive"))
+    global _family
+    _family = DRIVE_FONT if drive else FONT
+    if drive:
+        want = ("earth", "landuse", "water", "roads", "places")
+    else:
+        want = tuple(n for n in ("earth", "landcover", "landuse", "natural", "water", "roads",
+                                 "boundaries", "transit", "places", "pois", "buildings",
+                                 "physical_point", "physical_line")
+                     if not (n == "buildings" and (not lay.get("buildings", True) or z < 14))
+                     and not (n == "pois" and not (lay.get("pois", True) and lay.get("labels", True))))
     for arc in _vector(job.get("vector", [])):
         vz = min(z, arc.maxzoom)
         d = z - vz
@@ -334,7 +358,7 @@ def _render(job):
                 if gt != mvt.POLYGON:
                     continue
                 cls = LANDUSE.get(p.get("kind"), None)
-                if not cls:
+                if not cls or (drive and cls not in DRIVE_LANDUSE):
                     continue
                 ctx.set_source_rgb(*pal[cls])
                 _path(ctx, parts, tr, True)
@@ -344,7 +368,7 @@ def _render(job):
                 ctx.set_source_rgb(*pal["water"])
                 _path(ctx, parts, tr, True)
                 ctx.fill()
-            elif gt == mvt.LINE:
+            elif gt == mvt.LINE and not drive:
                 kind = p.get("kind", "")
                 w = (1.6 if kind == "river" else 0.9) * s * (1.4 if z >= 14 else 1.0)
                 ctx.set_source_rgb(*pal["water_line"])
@@ -354,7 +378,7 @@ def _render(job):
                 ctx.stroke()
 
     # ---- terrain
-    ter = _terrain(job.get("terrain"))
+    ter = None if drive else _terrain(job.get("terrain"))
     if ter is not None and (lay.get("hillshade", True) or lay.get("contours", True)
                             or lay.get("slope", False)):
         t0 = _t("draw", t0)
@@ -362,7 +386,9 @@ def _render(job):
                         night=job.get("theme") == "night")
         t0 = _t("terrain", t0)
 
-    if tr:
+    if tr and drive:
+        _roads(ctx, feats("roads"), tr, z, s, pal, drive=True)
+    elif tr:
         # protected-area outlines
         for gt, p, parts in feats("landuse"):
             if gt == mvt.POLYGON and LANDUSE.get(p.get("kind")) == "protected":
@@ -531,12 +557,16 @@ def _terrain_layers(ctx, ter, z, x, y, size, pal, lay, metric, night=False):
                         return
 
 
-def _roads(ctx, roads, tr, z, s, pal):
+def _roads(ctx, roads, tr, z, s, pal, drive=False):
     order = ["ferry", "rail", "track", "trail", "service", "minor", "major", "hw"]
     groups = {c: [] for c in order}
     for gt, p, parts in roads:
         if gt != mvt.LINE:
             continue
+        if drive:
+            c = _road_class(p)
+            if c in ("ferry", "rail", "track", "trail") or (c == "service" and z < 15):
+                continue
         if p.get("kind_detail") in ("sidewalk", "crossing") and z < 17:
             continue
         mz = p.get("min_zoom")
@@ -545,8 +575,8 @@ def _roads(ctx, roads, tr, z, s, pal):
         groups[_road_class(p)].append(parts)
     ctx.set_line_cap(cairo.LINE_CAP_ROUND)
     ctx.set_line_join(cairo.LINE_JOIN_ROUND)
-    # casings first for solid roads (zoom >= 12)
-    if z >= 12:
+    # casings first for solid roads (zoom >= 12); the drive map is flat
+    if z >= 12 and not drive:
         for c in ("minor", "major", "hw"):
             if not groups[c]:
                 continue

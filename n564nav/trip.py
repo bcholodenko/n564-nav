@@ -11,7 +11,7 @@ CLIMB_HYST_M = 3.0      # ignore elevation wiggles smaller than this
 
 class Trip:
     FIELDS = ("odo", "moving_s", "stopped_s", "max_speed", "ascent", "descent",
-              "start", "ele_ref")
+              "start", "ele_ref", "ele_max", "ele_min")
 
     def __init__(self, saved=None):
         self.reset()
@@ -29,6 +29,7 @@ class Trip:
         self.descent = 0.0
         self.start = time.time()
         self.ele_ref = None
+        self.ele_max = self.ele_min = None
         self._last = None
 
     def to_dict(self):
@@ -53,6 +54,8 @@ class Trip:
                     self.stopped_s += dt
         self._last = (fix.lat, fix.lon, now)
         if ele is not None:
+            self.ele_max = ele if self.ele_max is None else max(self.ele_max, ele)
+            self.ele_min = ele if self.ele_min is None else min(self.ele_min, ele)
             if self.ele_ref is None:
                 self.ele_ref = ele
             elif ele - self.ele_ref >= CLIMB_HYST_M:

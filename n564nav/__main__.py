@@ -27,15 +27,26 @@ def main():
     from .store import Settings
     name, old = sway.current()
     if name and not a.windowed:
-        o = Settings()["orientation"]
+        cfg = Settings()
+        o = cfg["orientation"]
+        if cfg.get("rotate", "auto") == "auto" and sway.sensor_orientation():
+            o = sway.sensor_orientation()
+            cfg["orientation"] = o
+            cfg.save()
+        sway.claim()
         sway.apply(name, o if o in sway.TRANSFORMS else "portrait")
     a.output = name
+    app = None
     try:
         from .app import App
-        App(a).run()
+        app = App(a)
+        app.run()
     finally:
-        if name and not a.windowed:
+        # put the screen back only if we still hold it: after a focus change
+        # n564-autorotate already runs the desktop's rotation and touch
+        if name and not a.windowed and (app is None or app.has_screen):
             sway.restore(name, old)
+            sway.release()
 
 
 def _centre(a, s):

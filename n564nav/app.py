@@ -9,14 +9,19 @@ import pygame
 from . import backlight, geo
 from .gps import GpsdSource, SimSource
 from .store import Recorder, Settings, Track, Waypoints
+from .expedition import ExpeditionMixin
 from .features import MENU_CHILDREN, Features
+from .huntfish import HuntMixin
+from .mapget import MapsMixin
+from .symbols import SymbolsMixin, badge, key_of
+from .weather import WeatherMixin
 from .photo import PhotoMixin
 from .routes import RouteMixin
 from .transfer import TransferMixin
 from .store import TRACK_LOG
 from .trip import Trip
 from .vtiles import VectorSource
-from .ui import (THEME_ORDER, THEMES, Fonts, arrow, chevron, corner_brackets,
+from .ui import (THEME_ORDER, THEMES, Fonts, shade, arrow, chevron, corner_brackets,
                  icon, panel)
 
 Z20 = 20
@@ -24,6 +29,40 @@ TAP_SLOP = 14
 LONG_PRESS = 0.7
 DOUBLE_TAP = 0.35
 ARRIVE_M = 15
+UNLOCK_HOLD = 1.2           # seconds to hold the bar to leave the pocket lock
+
+
+def beep():
+    """Three short tones through PipeWire (or ALSA), in the background."""
+    import shutil
+    import struct
+    import subprocess
+    import wave
+    path = os.path.expanduser("~/.cache/n564-nav/alert.wav")
+    if not os.path.exists(path):
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            rate = 22050
+            frames = bytearray()
+            for k in range(3):
+                for i in range(int(rate * 0.14)):
+                    env = min(1.0, i / 200, (rate * 0.14 - i) / 200)
+                    frames += struct.pack("<h", int(14000 * env * math.sin(2 * math.pi * 1760 * i / rate)))
+                frames += b"\0\0" * int(rate * 0.08)
+            with wave.open(path, "wb") as wv:
+                wv.setnchannels(1)
+                wv.setsampwidth(2)
+                wv.setframerate(rate)
+                wv.writeframes(bytes(frames))
+        except OSError:
+            return
+    for cmd in (["pw-play", path], ["aplay", "-q", path]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+            return
 
 LAYER_DEFAULTS = {"hillshade": True, "contours": True, "labels": True, "pois": True,
                   "buildings": True, "grid": False, "waypoints": True, "tracks": True,
@@ -46,7 +85,8 @@ class Poly:
             self.w.append(g20(p["lat"], p["lon"]))
 
 
-class App(Features, PhotoMixin, RouteMixin, TransferMixin):
+class App(Features, PhotoMixin, RouteMixin, TransferMixin, WeatherMixin, ExpeditionMixin, MapsMixin,
+          SymbolsMixin, HuntMixin):
     def __init__(self, args):
         self.args = args
         os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
@@ -88,6 +128,11 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         self.cam = None             # camera helper while the PHOTO screen is open
         self.view_photo = None
         self.xfer = None            # Wi-Fi transfer server while TRANSFER is open
+        self.exp = None             # expedition mode state while it runs
+        self.pocket = False         # pocket lock: touches ignored until a long hold on the bar
+        self.unlock_t = None        # when the unlock hold started
+        self.prox_in = set()        # ids of waypoints whose proximity alarm has gone off
+        self.sym_target = None
         self.blanked = None         # previous backlight level while the screen is off
         self.swallow = False        # the touch that woke the screen
         self.last_input = time.monotonic()
@@ -113,6 +158,9 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         self.apply_brightness()
         if args.calibrate or (not args.windowed and not self.cal_matrix()):
             self.start_calibration()
+        if self.cfg.get("exp_active") and not args.windowed:
+            self.exp_start()                # carry on after a restart or a flat battery
+            self.say("EXPEDITION RESUMED")
 
     def open_display(self):
         if self.args.windowed:
@@ -408,12 +456,20 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
                 self.trip_saved = time.monotonic()
             if self.follow:
                 self.center = [f.lat, f.lon]
-            if self.rec.recording:
+            if self.rec.recording and not self.exp:
                 n = len(self.rec.points)
                 self.rec.add(f)
                 if len(self.rec.points) != n:
                     self.rec_poly.extend()
             self.update_nav()
+        self.exp_update()
+        self.maps_update()
+        self.proximity()
+        if self.pocket and self.unlock_t and time.monotonic() - self.unlock_t >= UNLOCK_HOLD:
+            self.pocket, self.unlock_t = False, None
+            self.say("UNLOCKED")
+        elif self.pocket and self.unlock_t:
+            self.dirty = True
         if self.press and not self.press.get("drag") and not self.press.get("long"):
             if time.monotonic() - self.press["t"] > LONG_PRESS and self.press.get("map"):
                 self.press["long"] = True
@@ -546,6 +602,19 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
             return
         if is_touch_mouse:
             return      # touch is handled from the finger events below
+        if self.pocket and ev.type in (pygame.FINGERDOWN, pygame.FINGERUP, pygame.FINGERMOTION,
+                                       pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP, pygame.MOUSEMOTION,
+                                       pygame.KEYDOWN, pygame.TEXTINPUT):
+            if ev.type == pygame.FINGERDOWN:
+                pos = self.finger_pos(ev.x, ev.y)
+                if self.unlock_rect().collidepoint(pos):
+                    self.unlock_t = time.monotonic()
+            elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.unlock_rect().collidepoint(ev.pos):
+                self.unlock_t = time.monotonic()
+            elif ev.type in (pygame.FINGERUP, pygame.MOUSEBUTTONUP):
+                self.unlock_t = None
+            self.dirty = True
+            return
         if ev.type == pygame.QUIT:
             self.running = False
         elif ev.type in (pygame.VIDEORESIZE, pygame.WINDOWSIZECHANGED):
@@ -650,7 +719,8 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
                 fx, fy = self.focus()
                 self.center = list(self.to_latlon(fx - dx, fy - dy))
                 self.follow = False
-            elif self.screen_name in ("points", "tracks", "sats", "setup"):
+            elif self.screen_name in ("points", "tracks", "sats", "setup", "weather", "maps", "expedition",
+                                      "tripfield", "symbols"):
                 self.scroll = max(0, self.scroll - dy)
             self.dirty = True
         p["last"] = pos
@@ -658,6 +728,7 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
     def pointer_up(self, pos):
         p, self.press = self.press, None
         if p and p.get("slider"):
+            backlight.flush()
             self.cfg.save()
             return
         if not p or p.get("drag") or p.get("long") or self.pinch:
@@ -711,8 +782,16 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
             return
         lat, lon = self.to_latlon(*pos)
         w = self.wpts.add(lat, lon, None)
+        self.marked(w)
+
+    def marked(self, w):
+        """A new waypoint from MARK or a long press: default symbol, then the picker."""
+        w["sym"] = self.cfg.get("last_sym") or "flag"
+        self.wpts.save()
         self.sel_wpt = w
         self.say("MARKED %s" % w["name"])
+        if self.cfg.get("ask_symbol", True):
+            self.pick_symbol(w, after_mark=True)
 
     def wpt_near(self, pos):
         best, bd = None, 34 * self.s
@@ -734,6 +813,12 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
             self.screen_name = "map"
             if self.view_photo is not None:
                 self.sel_wpt = self.view_photo
+        elif self.screen_name == "symbols":
+            self.screen_name = "map"
+            self.sel_wpt = self.sym_target
+        elif self.screen_name == "tripfield":
+            self.screen_name = "trip"
+            self.scroll = 0
         elif self.screen_name in MENU_CHILDREN:
             if self.screen_name == "find":
                 pygame.key.stop_text_input()
@@ -754,6 +839,9 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
     # ---- actions -----------------------------------------------------------
 
     def act_rec(self):
+        if self.rec.recording and self.exp:
+            self.exp = None
+            self.cfg["exp_active"] = False
         if self.rec.recording:
             t = self.rec.stop()
             self.rec_poly = None
@@ -777,8 +865,7 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         else:
             self.say("NO GPS FIX · PAN MAP TO MARK")
             return
-        self.sel_wpt = w
-        self.say("MARKED %s" % w["name"])
+        self.marked(w)
 
     def open_screen(self, name):
         self.track_list = None
@@ -854,6 +941,7 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
             if d < ARRIVE_M and not n.get("arrived"):
                 n["arrived"] = True
                 self.say("ARRIVED · %s" % n["w"]["name"], 5)
+                self.alert()
         else:
             fol = n["follow"]
             was_off = n.get("off_alert", False)
@@ -928,6 +1016,9 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         return t
 
     def power_update(self):
+        if self.exp:
+            self.exp_power()
+            return
         if self.blanked is not None:
             return
         t = self.screen_off_after()
@@ -946,16 +1037,85 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         backlight.unblank(prev)
         self.apply_brightness()
         self.last_input = time.monotonic()
+        if self.exp and self.screen_name in ("map", "menu") and not self.pocket:
+            self.screen_name = "expedition"     # what you want to see on an expedition
         self.dirty = True
 
-    def alert(self):
-        """Something needs attention (arrival, off route): turn the screen on."""
+    def alert(self, sound=True):
+        """Something needs attention (arrival, off route, near a waypoint):
+        turn the screen on, and beep unless sounds are off in Setup."""
         self.last_input = time.monotonic()
         self.wake()
+        if sound and self.cfg.get("alert_sound", True):
+            beep()
+
+    def proximity(self):
+        if not self.fix.valid or not self.cfg.get("prox_on", True):
+            return
+        f = self.fix
+        for w in self.wpts.items:
+            r = w.get("alarm")
+            if not r:
+                continue
+            d = geo.distance(f.lat, f.lon, w["lat"], w["lon"])
+            k = id(w)
+            if d <= r and k not in self.prox_in:
+                self.prox_in.add(k)
+                self.say("NEAR %s · %s" % (w["name"], geo.fmt_dist(d, self.metric)), 8)
+                self.alert()
+            elif d > r * 1.2 + 10 and k in self.prox_in:
+                self.prox_in.discard(k)
+
+    ALARM_STEPS = [0, 50, 100, 250, 500, 1000]
+
+    def cycle_alarm(self, w):
+        cur = w.get("alarm") or 0
+        steps = self.ALARM_STEPS
+        nxt = steps[(steps.index(cur) + 1) % len(steps)] if cur in steps else 0
+        if nxt:
+            w["alarm"] = nxt
+        else:
+            w.pop("alarm", None)
+        self.prox_in.discard(id(w))
+        self.wpts.save()
+        self.dirty = True
+
+    def set_pocket(self, on):
+        self.pocket = on
+        self.unlock_t = None
+        if on:
+            self.screen_name = "map"
+            self.sel_wpt = None
+            self.press, self.fingers, self.pinch = None, {}, None
+            self.say("LOCKED · HOLD THE BAR TO UNLOCK")
+        self.dirty = True
+
+    def unlock_rect(self):
+        return pygame.Rect(0, self.H - self.dock_h, self.W, self.dock_h)
+
+    def draw_pocket(self):
+        th, U = self.th, self.U
+        r = self.unlock_rect()
+        self.screen.fill(th["panel"], r)
+        pygame.draw.line(self.screen, th["accent"], r.topleft, r.topright, 2)
+        held = (time.monotonic() - self.unlock_t) / UNLOCK_HOLD if self.unlock_t else 0
+        if held:
+            self.screen.fill(th["accent"], (r.left, r.top + 2, int(r.width * min(1, held)), r.height - 2))
+        col = th["bg"] if held > 0.5 else th["text"]
+        icon(self.screen, "lock", r.left + U(46), r.centery, U(18), col)
+        self.text("LOCKED", "monob", 18, col, (r.left + U(84), r.centery - U(12)), "midleft", 2)
+        self.text("HOLD HERE TO UNLOCK", "mono", 12, col, (r.left + U(84), r.centery + U(14)), "midleft", 1.4)
 
     def set_brightness(self, value):
         self.cfg["brightness"] = value
-        self.apply_brightness()
+        if value == "auto":
+            self.apply_brightness()
+        else:
+            # from the slider: written once the finger settles (see backlight.py)
+            pct = int(value)
+            if self.cfg.get("power") == "low":
+                pct = min(pct, 40)
+            backlight.set_percent_soon(pct)
         self.dirty = True
 
     def quit(self):
@@ -1029,8 +1189,14 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
              "sun": self.draw_sun, "profile": self.draw_profile,
              "project": self.draw_project, "camera": self.draw_camera,
              "photo": self.draw_photo, "routes": self.draw_routes,
-             "transfer": self.draw_transfer}[self.screen_name]()
+             "transfer": self.draw_transfer, "weather": self.draw_weather,
+             "expedition": self.draw_expedition, "maps": self.draw_maps,
+             "symbols": self.draw_symbols, "hunt": self.draw_hunt,
+             "tripfield": self.draw_tripfield}[self.screen_name]()
         self.draw_status()
+        if self.pocket:
+            self.hits = []
+            self.draw_pocket()
         if self.screen_name == "find" and self.edit is None:
             self.draw_find_keyboard()
         if self.edit is not None:
@@ -1104,17 +1270,18 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
             x, y = self.to_screen(w["lat"], w["lon"])
             if -40 < x < self.W + 40 and -40 < y < self.H + 40:
                 sel = w is self.sel_wpt or (self.nav and self.nav.get("w") is w)
-                d = self.U(9 if sel else 7)
-                pts = [(x, y - d), (x + d, y), (x, y + d), (x - d, y)]
-                pygame.draw.polygon(scr, th["accent"] if sel else th["wpt"], pts)
-                pygame.draw.polygon(scr, th["wpt_edge"], pts, 2)
+                d = self.U(13 if sel else 11)
+                if w.get("alarm") and self.cfg.get("prox_on", True):
+                    rpx = w["alarm"] / geo.m_per_px(w["lat"], self.zoom) * self.ms
+                    if 14 < rpx < 3000:
+                        pygame.draw.circle(scr, th["warn"], (int(x), int(y)), int(rpx), max(1, self.U(2)))
+                badge(scr, key_of(w), x, y, d, th["accent"] if sel else th["wpt"], th["wpt_edge"],
+                      th["wpt_edge"], self.fonts.get("monob", 14 if sel else 12))
                 if self.zoom >= 12 or sel:
                     t = self.fonts.render(w["name"], "monob", 12, th["wpt"], 1)
                     bg = pygame.Rect(x + d + self.U(4), y - t.get_height() / 2,
                                      t.get_width() + self.U(8), t.get_height())
-                    s = pygame.Surface(bg.size, pygame.SRCALPHA)
-                    s.fill(th["wpt_edge"] + (170,))
-                    scr.blit(s, bg)
+                    shade(scr, bg, th["wpt_edge"], 170)
                     scr.blit(t, (bg.x + self.U(4), bg.y))
         # position
         f = self.fix
@@ -1252,6 +1419,8 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         self.button((x, y0 + 2 * (bs + U(8)), bs, bs), self.act_follow, ic="follow",
                     active=self.follow)
         self.label("Z%d" % self.zoom, (x + bs / 2, y0 - U(8)), th["text"], "midbottom", 12)
+        if not self.pocket:
+            self.button((x, y0 - U(30) - bs, bs, bs), lambda: self.set_pocket(True), ic="lock")
 
         self.draw_scale()
 
@@ -1430,12 +1599,14 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
 
     def draw_wpt_card(self, w):
         th, U, f = self.th, self.U, self.fix
-        h = U(150) + (U(56) if w.get("photo") else 0)
+        h = U(206) + (U(56) if w.get("photo") else 0)
         card = pygame.Rect(U(10), self.H - self.dock_h - U(10) - h, self.W - U(96), h)
         panel(self.screen, card, th, alpha=245)
         x0, y = card.left + U(16), card.top + U(12)
-        self.label("WAYPOINT", (x0, y))
-        self.text(w["name"], "sans", 24, th["text"], (x0, y + U(14)))
+        badge(self.screen, key_of(w), x0 + U(16), y + U(30), U(16), th["wpt"], th["wpt_edge"], th["wpt_edge"],
+              self.fonts.get("monob", 16))
+        self.label("WAYPOINT", (x0 + U(42), y))
+        self.text(w["name"], "sans", 24, th["text"], (x0 + U(42), y + U(14)))
         a, b = geo.fmt_coords(w["lat"], w["lon"], self.cfg["coords"])
         averaging = self.avg is not None and self.avg.target is w
         if not averaging:
@@ -1446,7 +1617,7 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
             self.text("%s · %03d° %s" % (geo.fmt_dist(d, self.metric), round(br) % 360,
                                           geo.compass_point(br)),
                       "monob", 14, th["text"], (card.right - U(16), y), "topright")
-        by = card.bottom - U(12) - U(48)
+        by = card.bottom - U(12) - U(48) - U(56)
         if w.get("photo"):
             th_h = by - U(8) - (card.top + U(36))
             img = self.photo_thumb(w, th_h * 4 // 3)
@@ -1465,6 +1636,12 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
             self.button((x0 + bw + U(8), by, bw, U(48)), lambda: self.finish_average(False), "CANCEL",
                         alpha=255)
             return
+        bw2 = (card.width - U(32) - U(8)) / 2
+        al = w.get("alarm")
+        self.button((x0, by + U(56), bw2, U(48)), lambda: self.pick_symbol(w), "SYMBOL", alpha=255)
+        self.button((x0 + bw2 + U(8), by + U(56), bw2, U(48)), lambda: self.cycle_alarm(w),
+                    ("ALARM " + geo.fmt_dist(al, self.metric)) if al else "ALARM OFF",
+                    color=th["warn"] if al else None, alpha=255)
         bw = (card.width - U(32) - 3 * U(8)) / 4
         self.button((x0, by, bw, U(48)), lambda: self.goto_wpt(w), "GO TO", alpha=255)
         self.button((x0 + bw + U(8), by, bw, U(48)), lambda: self.start_average(w), "AVG", alpha=255)
@@ -1545,9 +1722,10 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
         def row(w, r):
             d = geo.distance(ref[0], ref[1], w["lat"], w["lon"])
             b = geo.bearing(ref[0], ref[1], w["lat"], w["lon"])
-            dd = U(8)
-            cx, cy = r.left + U(30), r.centery
-            pygame.draw.polygon(self.screen, th["accent"], [(cx, cy - dd), (cx + dd, cy), (cx, cy + dd), (cx - dd, cy)])
+            badge(self.screen, key_of(w), r.left + U(30), r.centery, U(17), th["wpt"], th["wpt_edge"],
+                  th["wpt_edge"], self.fonts.get("monob", 16))
+            if w.get("alarm"):
+                pygame.draw.circle(self.screen, th["warn"], (r.left + U(30), r.centery), U(21), 2)
             self.text(w["name"], "sans", 22, th["text"], (r.left + U(56), r.top + U(12)))
             sub = time.strftime("%b %d %H:%M", time.localtime(w["time"])).upper() if w.get("time") else ""
             if w.get("ele") is not None:
@@ -1631,6 +1809,12 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
             self.label("SCREEN OFF AFTER 30 S AT MOST · BRIGHTNESS ≤ 40% · SLOWER REDRAW",
                        (U(24), y - U(16)), th["dim"], size=10)
             y += U(8)
+        y = self.seg(y, "Choose a symbol when marking", [(True, "ON"), (False, "OFF")],
+                     bool(self.cfg.get("ask_symbol", True)), lambda v: self.set_cfg("ask_symbol", v))
+        y = self.seg(y, "Proximity alarms", [(True, "ON"), (False, "OFF")],
+                     bool(self.cfg.get("prox_on", True)), lambda v: self.set_cfg("prox_on", v))
+        y = self.seg(y, "Alert sound (arrival, off route, proximity)", [(True, "ON"), (False, "OFF")],
+                     bool(self.cfg.get("alert_sound", True)), lambda v: self.set_cfg("alert_sound", v))
         y = self.seg(y, "Track points", [(k, lbl) for k, lbl, _, _ in TRACK_LOG],
                      self.cfg.get("track_log", "auto"), lambda v: self.set_cfg("track_log", v))
         self.label("Maps", (U(24), y))
@@ -1693,8 +1877,32 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
             a, b = geo.fmt_coords(f.lat, f.lon, self.cfg["coords"])
             self.text("%s   %s" % (a, b), "monob", 15, th["text"], (U(24), y))
             y += U(26)
-            self.label("ACCURACY ±%s · ELEV %s" % (geo.fmt_dist(f.eph or 0, self.metric),
-                                                   geo.fmt_alt(f.alt, self.metric)), (U(24), y))
+            # accuracy: the big number is what matters in the field
+            eph = f.eph
+            if eph is not None:
+                q, qc = (("EXCELLENT", th["accent"]) if eph <= 5 else ("GOOD", th["accent"]) if eph <= 10
+                         else ("FAIR", th["warn"]) if eph <= 25 else ("POOR", th["alert"]))
+                self.label("ACCURACY", (U(24), y))
+                rr = self.text("±" + geo.fmt_alt(eph, self.metric).replace(" ", ""), "num", 30, qc,
+                               (U(24), y + U(16)))
+                self.text(q, "monob", 14, qc, (rr.right + U(12), rr.bottom - U(8)), "bottomleft", 1.4)
+                y += U(58)
+            age = time.time() - f.time if f.time else None
+            bits = []
+            if f.epv is not None:
+                bits.append("VERT ±%s" % geo.fmt_alt(f.epv, self.metric))
+            if f.hdop is not None:
+                bits.append("HDOP %.1f" % f.hdop)
+            if f.pdop is not None:
+                bits.append("PDOP %.1f" % f.pdop)
+            if age is not None:
+                bits.append("FIX %ds AGO" % age if age >= 2 else "FIX NOW")
+            if bits:
+                self.label(" · ".join(bits), (U(24), y))
+                y += U(22)
+            self.label("ELEV %s (GPS)%s" % (geo.fmt_alt(f.alt, self.metric),
+                                            " · %s (MAP)" % geo.fmt_alt(self.map_ele, self.metric)
+                                            if self.map_ele is not None else ""), (U(24), y))
             y += U(26)
         pygame.draw.line(self.screen, th["line"], (U(16), y), (self.W - U(16), y))
         y += U(12)
@@ -1746,9 +1954,7 @@ class App(Features, PhotoMixin, RouteMixin, TransferMixin):
     def draw_rename(self):
         th, U = self.th, self.U
         self.hits = []          # modal: only its own buttons respond
-        shade = pygame.Surface((self.W, self.H), pygame.SRCALPHA)
-        shade.fill((0, 0, 0, 150))
-        self.screen.blit(shade, (0, 0))
+        shade(self.screen, (0, 0, self.W, self.H), (0, 0, 0), 150)
         box = pygame.Rect(U(20), U(70), self.W - U(40), U(200))
         panel(self.screen, box, th, alpha=255)
         self.label("RENAME WAYPOINT", (box.left + U(18), box.top + U(16)))

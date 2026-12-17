@@ -3,7 +3,7 @@
 """n564-mapmaker: build offline maps for n564-nav on a computer with internet.
 
   vector   OpenStreetMap vector tiles: an extract of the Protomaps daily build
-           (needs the `pmtiles` tool: brew install pmtiles)
+           (uses the `pmtiles` tool if installed, else the built-in extractor)
   terrain  elevation tiles (AWS Terrain Tiles, Terrarium PNG) for hillshade,
            contours and map elevation
   names    search index (places, peaks, POIs, trails, water) for FIND
@@ -103,14 +103,21 @@ def latest_build():
 def cmd_vector(a):
     (w, s, e, n), base = bbox_args(a)
     tool = shutil.which("pmtiles")
-    if not tool:
-        sys.exit("The `pmtiles` tool is needed for vector maps.\n"
-                 "  macOS:  brew install pmtiles\n"
-                 "  other:  https://github.com/protomaps/go-pmtiles/releases")
     key = a.build or latest_build()
     src = key if key.startswith("http") else BUILD_URL.format(key=key)
     out = base + ".pmtiles"
     print("Protomaps build %s -> %s (z0-%d)" % (key, out, a.maxzoom))
+    if not tool:
+        # no `pmtiles` tool: the same extract in Python (also what the tablet uses)
+        from n564nav import mapget
+
+        def prog(stage, done, total):
+            if stage == "tiles":
+                print("\r  %.0f / %.0f MB" % (done / 1e6, total / 1e6), end="", flush=True)
+        r = mapget.extract(src, out, (w, s, e, n), a.maxzoom, progress=prog, dry_run=a.dry_run,
+                           info={"build": key, "name": base})
+        print("\n  %d tiles, %.0f MB" % (r["tiles"], r["bytes"] / 1e6))
+        return out
     cmd = [tool, "extract", src, out, "--bbox=%.5f,%.5f,%.5f,%.5f" % (w, s, e, n),
            "--maxzoom=%d" % a.maxzoom, "--download-threads=4"]
     if a.dry_run:
@@ -187,82 +194,19 @@ def cmd_terrain(a):
 
 # ---- names ----------------------------------------------------------------
 
-NAME_KINDS = {
-    "places": None,                                  # every named place
-    "pois": {"peak", "volcano", "saddle", "spring", "waterfall", "camp_site", "shelter",
-             "alpine_hut", "trailhead", "viewpoint", "picnic_site", "drinking_water",
-             "ranger_station", "information", "parking", "national_park", "park",
-             "nature_reserve", "protected_area", "toilets", "fuel", "hospital",
-             "attraction", "museum", "campground"},
-    "water": None,
-    "roads": None,                                   # only named trails, see below
-    "landuse": {"national_park", "protected_area", "nature_reserve", "park", "forest"},
-}
-_ARC = {}
-
-
-def _names_for_tile(args):
-    from n564nav import mvt
-    from n564nav.pmtiles import PMTiles
-    path, z, x, y = args
-    arc = _ARC.get(path) or _ARC.setdefault(path, PMTiles(path))
-    data = arc.get(z, x, y)
-    if not data:
-        return []
-    out = []
-    n = 1 << z
-    for lname, (extent, feats) in mvt.decode(data, want=set(NAME_KINDS)).items():
-        allowed = NAME_KINDS[lname]
-        for gt, p, parts in feats:
-            name = p.get("name")
-            if not name or not parts or not parts[0]:
-                continue
-            kind = p.get("kind", lname)
-            if lname == "roads":
-                if kind != "path" or p.get("kind_detail") in ("pedestrian", "sidewalk", "crossing"):
-                    continue
-                kind = "trail"
-            elif allowed is not None and kind not in allowed:
-                continue
-            px, py = parts[0][len(parts[0]) // 2]
-            gx, gy = (x + px / extent) / n, (y + py / extent) / n
-            lon = gx * 360 - 180
-            lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * gy))))
-            out.append((name, kind, lat, lon))
-    return out
-
-
 def cmd_names(a, pm_path=None):
-    from concurrent.futures import ProcessPoolExecutor
-    from n564nav.pmtiles import PMTiles
+    from n564nav import names
     path = pm_path or a.input
     if not path:
         _, base = bbox_args(a)
         path = base + ".pmtiles"
-    arc = PMTiles(path)
-    z = min(14, arc.maxzoom)
-    w, s, e, n = arc.bounds
-    x0, y0, x1, y1 = tile_range(w, s, e, n, z)
-    jobs = [(os.path.abspath(path), z, x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
-    out = os.path.splitext(path)[0] + ".names.sqlite"
-    print("indexing names from %d tiles (z%d) -> %s" % (len(jobs), z, out))
-    seen = {}
     t0 = time.monotonic()
-    with ProcessPoolExecutor() as ex:
-        for i, rows in enumerate(ex.map(_names_for_tile, jobs, chunksize=64)):
-            for name, kind, lat, lon in rows:
-                seen.setdefault((name, kind, round(lat, 2), round(lon, 2)), (name, kind, lat, lon))
-            if i % 2000 == 0:
-                print("\r  %d/%d tiles, %d names" % (i, len(jobs), len(seen)), end="", flush=True)
-    print("\r  %d tiles, %d names in %.0f s" % (len(jobs), len(seen), time.monotonic() - t0))
-    if os.path.exists(out):
-        os.remove(out)
-    db = sqlite3.connect(out)
-    db.execute("CREATE TABLE names (name TEXT, kind TEXT, lat REAL, lon REAL)")
-    db.executemany("INSERT INTO names VALUES (?,?,?,?)", seen.values())
-    db.execute("CREATE INDEX names_name ON names (name COLLATE NOCASE)")
-    db.commit()
-    db.close()
+    print("indexing names in %s" % path)
+
+    def progress(i, n, k):
+        print("\r  %d/%d tiles, %d names" % (i, n, k), end="", flush=True)
+    out = names.build(path, progress=progress)
+    print("\n  %s in %.0f s" % (out, time.monotonic() - t0))
     return out
 
 

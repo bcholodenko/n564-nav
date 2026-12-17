@@ -23,8 +23,9 @@ CACHE_MB = 1500
 
 def cache_dir(params, vector, terrain):
     """Disk-cache folder for one look (theme, layers, units) of one map set."""
+    ter = [t for t in (terrain or "").split(os.pathsep) if t]
     ident = {"p": params, "maps": [(p, os.path.getmtime(p)) for p in vector]
-             + ([(terrain, os.path.getmtime(terrain))] if terrain else []), "v": 3}
+             + [(t, os.path.getmtime(t)) for t in ter], "v": 3}
     h = hashlib.sha1(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:16]
     return os.path.join(CACHE_ROOT, h)
 
@@ -62,7 +63,7 @@ class VectorSource:
         found, ter = find_maps(dirs)
         self.vector = [p for p, _ in found]
         self.archives = [a for _, a in found]
-        self.terrain_path = ter[0] if ter else None
+        self.terrain_path = os.pathsep.join(ter) if ter else None     # all terrain files
         self.terrain = Terrain(self.terrain_path) if self.terrain_path else None
         self.cache = OrderedDict()
         self.cache_tiles = cache_tiles
@@ -97,7 +98,7 @@ class VectorSource:
     def summary(self):
         parts = [os.path.basename(p).upper() for p in self.vector]
         if self.terrain_path:
-            parts.append("TERRAIN " + os.path.basename(self.terrain_path).upper())
+            parts += ["TERRAIN " + os.path.basename(t).upper() for t in self.terrain_path.split(os.pathsep)]
         return " · ".join(parts) if parts else "NO MAPS IN ~/Maps"
 
     def _submit(self, z, x, y, size):

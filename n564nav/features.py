@@ -14,7 +14,7 @@ from .trip import Averager, fmt_area, perimeter, polygon_area, project
 from .ui import corner_brackets, panel
 
 MENU_CHILDREN = {"layers", "find", "trip", "sun", "project", "setup", "sats", "camera", "routes",
-                 "transfer"}
+                 "transfer", "weather", "expedition", "maps", "hunt"}
 
 
 def _hm(t):
@@ -37,12 +37,16 @@ class Features:
             ("FIND", "Places, peaks, waypoints", self.open_find),
             ("TRIP", "Odometer, times, climb", lambda: self.open_screen("trip")),
             ("SUN & MOON", "Rise, set, phase", lambda: self.open_screen("sun")),
+            ("HUNT & FISH", "Best times today", self.open_hunt),
             ("MEASURE", "Distance on the map", lambda: self.start_tool("measure")),
             ("AREA", "Walk or tap a boundary", lambda: self.start_tool("area")),
             ("PROJECT", "Waypoint by bearing", self.open_project),
             ("PHOTO", "Geotagged photo waypoint", self.open_camera),
             ("ROUTES", "Follow a GPX route", lambda: self.open_screen("routes")),
             ("TRANSFER", "Wi-Fi: GPX, photos, maps", self.open_transfer),
+            ("WEATHER", "Forecast, saved offline", self.open_weather),
+            ("EXPEDITION", "Days on one charge", self.open_expedition),
+            ("MAPS", "Download and update", self.open_maps),
             ("SATELLITES", "GPS signal and fix", lambda: self.open_screen("sats")),
             ("SETUP", "Display, power, touch", lambda: self.open_screen("setup")),
         ]
@@ -256,33 +260,144 @@ class Features:
 
     # ---- trip computer ----------------------------------------------------
 
+    # data fields: key -> (label, value function); the trip computer shows ten
+    def trip_fields(self):
+        t, m, f = self.trip, self.metric, self.fix
+
+        def nav(i):
+            if not (self.nav and f.valid):
+                return "---"
+            return self.nav_remaining()[i]
+
+        def eta(i, clock):
+            d = nav(i)
+            if d == "---":
+                return d
+            v = f.speed if (f.speed or 0) > 0.5 else t.avg_moving
+            if not v or v < 0.3:
+                return "---"
+            s = d / v
+            if clock:
+                return time.strftime("%H:%M", time.localtime(time.time() + s))
+            return _dur(s)
+
+        def sun(k):
+            from . import astro
+            lat, lon = (f.lat, f.lon) if f.valid else tuple(self.center)
+            lt = time.localtime()
+            mid = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+            key = (round(lat, 1), round(lon, 1), mid)
+            if getattr(self, "_tf_sun_key", None) != key:
+                self._tf_sun, self._tf_sun_key = astro.day_events(lat, lon, mid), key
+            v = self._tf_sun.get(k)
+            return time.strftime("%H:%M", time.localtime(v)) if v else "--:--"
+        return {
+            "odo": ("TRIP ODOMETER", lambda: geo.fmt_dist(t.odo, m)),
+            "moving": ("MOVING TIME", lambda: _dur(t.moving_s)),
+            "mavg": ("MOVING AVG", lambda: geo.fmt_speed(t.avg_moving, m)),
+            "maxspd": ("MAX SPEED", lambda: geo.fmt_speed(t.max_speed, m)),
+            "stopped": ("STOPPED", lambda: _dur(t.stopped_s)),
+            "oavg": ("OVERALL AVG", lambda: geo.fmt_speed(t.avg_overall, m)),
+            "ascent": ("TOTAL ASCENT", lambda: geo.fmt_alt(t.ascent, m)),
+            "descent": ("TOTAL DESCENT", lambda: geo.fmt_alt(t.descent, m)),
+            "elev": ("ELEVATION", lambda: geo.fmt_alt(self.best_ele(), m) if f.valid else "---"),
+            "elmax": ("MAX ELEVATION", lambda: geo.fmt_alt(t.ele_max, m) if t.ele_max is not None else "---"),
+            "elmin": ("MIN ELEVATION", lambda: geo.fmt_alt(t.ele_min, m) if t.ele_min is not None else "---"),
+            "since": ("SINCE", lambda: time.strftime("%b %d %H:%M", time.localtime(t.start)).upper()),
+            "speed": ("SPEED", lambda: geo.fmt_speed(f.speed, m) if f.valid else "---"),
+            "heading": ("HEADING", lambda: ("%03d° %s" % (round(f.track) % 360, geo.compass_point(f.track)))
+                        if f.valid and f.track is not None and (f.speed or 0) > 0.5 else "---"),
+            "accuracy": ("GPS ACCURACY", lambda: ("±" + geo.fmt_alt(f.eph, m)) if f.valid and f.eph else "---"),
+            "clock": ("TIME OF DAY", lambda: time.strftime("%H:%M")),
+            "battery": ("BATTERY", lambda: ("%d %%" % self.battery()) if self.battery() is not None else "---"),
+            "sunrise": ("SUNRISE", lambda: sun("sunrise")),
+            "sunset": ("SUNSET", lambda: sun("sunset")),
+            "todest": ("TO DESTINATION", lambda: geo.fmt_dist(nav(1), m) if nav(1) != "---" else "---"),
+            "tonext": ("TO NEXT", lambda: geo.fmt_dist(nav(0), m) if nav(0) != "---" else "---"),
+            "eta": ("ARRIVAL TIME", lambda: eta(1, True)),
+            "ete": ("TIME TO DESTINATION", lambda: eta(1, False)),
+            "track": ("TRACK LENGTH", lambda: geo.fmt_dist(self.rec.length, m) if self.rec.recording else "---"),
+            "points": ("TRACK POINTS", lambda: str(len(self.rec.points)) if self.rec.recording else "---"),
+        }
+
+    TRIP_DEFAULT = ["odo", "moving", "mavg", "maxspd", "stopped", "oavg", "ascent", "descent", "elev", "since"]
+
+    def trip_layout(self):
+        keys = list(self.cfg.get("trip_fields") or self.TRIP_DEFAULT)
+        keys = (keys + self.TRIP_DEFAULT)[:10]
+        allf = self.trip_fields()
+        return [k if k in allf else self.TRIP_DEFAULT[i] for i, k in enumerate(keys)]
+
     def draw_trip(self):
         th, U = self.th, self.U
-        y = self.sheet("TRIP COMPUTER") + U(16)
-        t, m = self.trip, self.metric
-        fields = [
-            ("TRIP ODOMETER", geo.fmt_dist(t.odo, m)), ("MOVING TIME", _dur(t.moving_s)),
-            ("MOVING AVG", geo.fmt_speed(t.avg_moving, m)), ("MAX SPEED", geo.fmt_speed(t.max_speed, m)),
-            ("STOPPED", _dur(t.stopped_s)), ("OVERALL AVG", geo.fmt_speed(t.avg_overall, m)),
-            ("TOTAL ASCENT", geo.fmt_alt(t.ascent, m)), ("TOTAL DESCENT", geo.fmt_alt(t.descent, m)),
-            ("ELEVATION", geo.fmt_alt(self.best_ele(), m) if self.fix.valid else "---"),
-            ("SINCE", time.strftime("%b %d %H:%M", time.localtime(t.start)).upper()),
-        ]
+        y = self.sheet("TRIP COMPUTER") + U(10)
+        self.label("TAP A FIELD TO CHANGE IT", (U(24), y))
+        y += U(22)
+        allf = self.trip_fields()
         w = (self.W - U(24) * 2 - U(10)) / 2
-        h = U(92)
-        for i, (k, v) in enumerate(fields):
+        h = min(U(92), (self.H - y - U(90)) / 5 - U(10))
+        for i, k in enumerate(self.trip_layout()):
+            label, fn = allf[k]
+            try:
+                v = fn()
+            except Exception:
+                v = "---"
             r = pygame.Rect(U(24) + (i % 2) * (w + U(10)), y + (i // 2) * (h + U(10)), w, h)
             panel(self.screen, r, th, alpha=255, brackets=False)
-            self.label(k, (r.left + U(14), r.top + U(12)))
+            self.label(label, (r.left + U(14), r.top + U(12)))
             num, sp, unit = v.partition(" ")
-            if k in ("SINCE",):
+            if k in ("since", "heading", "battery") or ":" in num:
                 num, unit = v, ""
-            rr = self.text(num, "num", 34, th["text"], (r.left + U(14), r.top + U(32)))
+            size = 34 if len(num) <= 7 else 24
+            rr = self.text(num, "num", size, th["text"], (r.left + U(14), r.top + U(32)))
             if unit:
                 self.text(unit, "mono", 13, th["dim"], (rr.right + U(6), rr.bottom - U(9)), "bottomleft")
+            self.hits.append((r, lambda i=i: self.pick_trip_field(i), None))
         y += 5 * (h + U(10)) + U(6)
-        self.button((U(24), y, self.W - U(48), U(56)), self.reset_trip, "RESET TRIP", key="!trip",
+        bw = (self.W - U(58)) / 2
+        self.button((U(24), y, bw, U(56)), self.reset_trip, "RESET TRIP", key="!trip", alpha=255)
+        self.button((U(34) + bw, y, bw, U(56)), self.reset_trip_layout, "DEFAULT FIELDS", key="!tripf",
                     alpha=255)
+
+    def pick_trip_field(self, slot):
+        self.tf_slot = slot
+        self.screen_name = "tripfield"
+        self.scroll = 0
+        self.dirty = True
+
+    def set_trip_field(self, key):
+        keys = self.trip_layout()
+        keys[self.tf_slot] = key
+        self.cfg["trip_fields"] = keys
+        self.cfg.save()
+        self.screen_name = "trip"
+        self.dirty = True
+
+    def reset_trip_layout(self):
+        self.cfg["trip_fields"] = list(self.TRIP_DEFAULT)
+        self.cfg.save()
+        self.dirty = True
+
+    def draw_tripfield(self):
+        th, U = self.th, self.U
+        y0 = self.sheet("FIELD %d" % (self.tf_slot + 1))
+        cur = self.trip_layout()[self.tf_slot]
+        allf = self.trip_fields()
+        items = list(allf.items())
+
+        def row(it, r):
+            k, (label, fn) = it
+            on = k == cur
+            if on:
+                self.screen.fill(th["accent"], r.inflate(0, -2))
+            self.text(label, "monob", 15, th["bg"] if on else th["text"], (r.left + U(24), r.centery), "midleft", 1.4)
+            try:
+                v = fn()
+            except Exception:
+                v = "---"
+            self.text(v, "mono", 14, th["bg"] if on else th["dim"], (r.right - U(24), r.centery), "midright")
+            self.hits.append((r.clip(pygame.Rect(0, y0, self.W, self.H)), lambda k=k: self.set_trip_field(k), None))
+        self.list_rows(y0, items, U(60), row)
 
     def reset_trip(self):
         self.trip.reset()

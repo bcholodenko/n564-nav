@@ -17,7 +17,9 @@ class Fix:
         self.alt = None          # metres above mean sea level
         self.speed = None        # m/s
         self.track = None        # course over ground, degrees true
-        self.eph = None          # horizontal error estimate, metres
+        self.eph = None          # horizontal error estimate, metres (95 %)
+        self.epv = None          # vertical error estimate, metres
+        self.hdop = self.vdop = self.pdop = None
         self.time = None         # epoch seconds of the fix
         self.sats_used = 0
         self.sats_seen = 0
@@ -103,9 +105,13 @@ class GpsdSource(threading.Thread):
                     if eph is None and "epx" in m and "epy" in m:
                         eph = math.hypot(m["epx"], m["epy"])
                     f.eph = eph
+                    f.epv = m.get("epv")
                     f.time = time.time()
                 f.updated = time.monotonic()
             elif cls == "SKY":
+                for k in ("hdop", "vdop", "pdop"):
+                    if m.get(k) is not None:
+                        setattr(f, k, m[k])
                 sats = m.get("satellites") or []
                 if sats:
                     f.sats = [(s.get("PRN"), s.get("ss", 0) or 0, bool(s.get("used")))
@@ -167,6 +173,8 @@ class SimSource(threading.Thread):
                     f.speed = distance(prev[0], prev[1], lat, lon)
                 f.lat, f.lon, f.alt = lat, lon, alt
                 f.eph = 4.0 + random.random() * 3
+                f.epv = f.eph * 1.6
+                f.hdop, f.vdop, f.pdop = 0.9, 1.3, 1.6
                 f.time = time.time()
                 f.sats = sats
                 f.sats_used, f.sats_seen = 9, len(sats)
